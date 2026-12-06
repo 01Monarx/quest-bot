@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="uz"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Solo Quest</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+:root{--bg:#050a1a;--panel:#0a1530;--line:#1f3a73;--cy:#3aa9ff;--cyt:#5cc8ff;--mut:#9db4d6;--tx:#d6ecff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font-family:system-ui,sans-serif}
+main{max-width:430px;margin:0 auto;min-height:100vh;padding:24px 20px;display:flex;flex-direction:column;gap:14px}
+.box{border:1px solid var(--cy);background:var(--panel);padding:16px}
+.sys{font-size:12px;letter-spacing:3px;color:var(--cyt)}
+h1{font-size:22px;margin:6px 0 0}
+.stats{display:flex;gap:28px;margin-top:12px}
+.stats small{display:block;font-size:12px;color:var(--mut)}
+.stats b{font-size:40px;color:var(--cyt)}
+.bar{height:8px;background:#16264d;margin-top:6px}.bar i{display:block;height:8px;background:var(--cy)}
+h2{font-size:13px;letter-spacing:2px;color:var(--cyt);margin:4px 0 0}
+.row{border:1px solid var(--line);padding:14px;display:flex;justify-content:space-between}
+.row b{color:var(--cyt)}.row.done{opacity:.55}.row.done b{color:#86efac}
+.boss{border:1px solid #ff6b6b;padding:14px;color:#ff9a9a}
+button{margin-top:auto;height:52px;border:1px solid var(--cy);background:#0f2a5c;color:#fff;font-size:16px;font-weight:700}
+button:focus-visible{outline:2px solid var(--cyt);outline-offset:2px}
+</style></head><body><main>
+<div class="box"><div class="sys">[ SYSTEM ]</div><h1 id="n"></h1>
+<div class="stats"><div><small>LEVEL</small><b id="l"></b></div><div><small>RANK</small><b id="r"></b></div><div><small>STREAK</small><b id="s"></b></div></div>
+<div id="xt" style="margin-top:12px;font-size:12px;color:var(--mut)"></div><div class="bar"><i id="xb"></i></div></div>
+<h2>KUNLIK KVEST</h2>
+<div class="row" id="push"><span>Otjimaniya</span><b></b></div>
+<div class="row" id="press"><span>Press</span><b></b></div>
+<div class="row" id="run"><span>Yugurish</span><b></b></div>
+<div class="boss" id="boss"></div>
+<button id="close">Botga qaytish</button>
+</main><script>
+const tg=window.Telegram&&Telegram.WebApp;if(tg){tg.ready();tg.expand();}
+const q=new URLSearchParams(location.search),g=(k,d='')=>q.get(k)||d,t=(id,v)=>document.getElementById(id).textContent=v;
+t('n','Player: '+g('n','Player'));t('l',g('l','1'));t('r',g('r','E'));t('s',g('s','0'));
+const x=+g('x',0),nd=+g('need',110);t('xt','XP '+x+' / '+nd);
+document.getElementById('xb').style.width=Math.min(100,x/nd*100)+'%';
+const d=g('d').split(',');
+[['push','pu','20 ta'],['press','pr','20 ta'],['run','ru','1 km']].forEach(([id,k,def])=>{
+ const r=document.getElementById(id),b=r.querySelector('b');
+ if(d.includes(id)){r.classList.add('done');b.textContent='Bajarildi';}else b.textContent=g(k,def);});
+const bd=+g('b',6);t('boss','Haftalik boss: '+(bd>0?bd+' kun qoldi':'bugun oxirgi kun'));
+document.getElementById('close').onclick=()=>tg?tg.close():history.back();
+</script></body></html>
