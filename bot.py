@@ -1,0 +1,256 @@
+import asyncio, os, sqlite3
+from datetime import datetime, timedelta
+from urllib.parse import urlencode
+from zoneinfo import ZoneInfo
+from aiogram import Bot, Dispatcher, F
+from aiogram.filters import CommandStart
+from aiogram.types import (CallbackQuery, InlineKeyboardButton as Btn,
+                           InlineKeyboardMarkup as Kb, Message, WebAppInfo)
+
+TOKEN = os.environ["BOT_TOKEN"]
+ADMIN = int(os.environ["ADMIN_ID"])
+WEBAPP = os.environ.get("WEBAPP_URL", "")
+TZ = ZoneInfo("Asia/Tashkent")
+DAILY_XP, BONUS_XP, BOSS_XP, PENALTY = 30, 10, 300, 50
+QUESTS = {"push": "Otjimaniya", "press": "Press", "run": "Yugurish"}
+
+db = sqlite3.connect(os.environ.get("DB_PATH", "quest.db"), check_same_thread=False)
+db.row_factory = sqlite3.Row
+db.executescript("""
+CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT, level INT DEFAULT 1,
+  xp INT DEFAULT 0, streak INT DEFAULT 0, joined TEXT, penalized TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS done(uid INT, day TEXT, quest TEXT, PRIMARY KEY(uid, day, quest));
+CREATE TABLE IF NOT EXISTS pend(uid INTEGER PRIMARY KEY, quest TEXT, stage TEXT, ts INT, day TEXT);
+CREATE TABLE IF NOT EXISTS boss(uid INT, week TEXT, status TEXT, PRIMARY KEY(uid, week));
+""")
+bot, dp = Bot(TOKEN), Dispatcher()
+
+
+def now(): return datetime.now(TZ)
+def today(): return now().strftime("%Y-%m-%d")
+def week():
+    y, w, _ = now().isocalendar()
+    return f"{y}-W{w}"
+def need(lv): return 100 + 10 * lv
+def amount(q, lv): return round(min(10, 1 + 0.2 * (lv - 1)), 1) if q == "run" else min(100, 20 + 2 * (lv - 1))
+def label(q, lv): return f"{amount(q, lv)} km" if q == "run" else f"{amount(q, lv)} ta"
+def min_sec(q, lv): return int(amount(q, lv) * (150 if q == "run" else 1.5))  # eng kam vaqt
+def rank(lv):
+    for lim, r in ((10, "E"), (20, "D"), (30, "C"), (40, "B"), (50, "A")):
+        if lv <= lim: return r
+    return "S"
+def user(uid): return db.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+def done_today(uid):
+    return {r["quest"] for r in db.execute("SELECT quest FROM done WHERE uid=? AND day=?", (uid, today()))}
+
+
+def add_xp(uid, n):
+    u = user(uid)
+    lv, xp = u["level"], u["xp"] + n
+    while xp >= need(lv):
+        xp -= need(lv)
+        lv += 1
+    db.execute("UPDATE users SET level=?, xp=? WHERE id=?", (lv, xp, uid))
+    db.commit()
+    return lv
+
+
+def app_url(u):
+    lv = u["level"]
+    p = dict(n=u["name"], l=lv, r=rank(lv), x=u["xp"], need=need(lv), s=u["streak"],
+             pu=label("push", lv), pr=label("press", lv), ru=label("run", lv),
+             d=",".join(sorted(done_today(u["id"]))), b=6 - now().weekday())
+    return WEBAPP + "?" + urlencode(p)
+
+
+def menu(u):
+    rows = [[Btn(text="Bugungi kvest", callback_data="q")],
+            [Btn(text="Profil", callback_data="p"), Btn(text="Reyting", callback_data="top")],
+            [Btn(text="Haftalik boss", callback_data="boss")]]
+    if WEBAPP:
+        rows.append([Btn(text="Mini App ochish", web_app=WebAppInfo(url=app_url(u)))])
+    return Kb(inline_keyboard=rows)
+
+
+def profile_text(u):
+    lv = u["level"]
+    return (f"Player: {u['name']}\nLevel {lv} | Rank {rank(lv)}\n"
+            f"XP: {u['xp']} / {need(lv)}\nStreak: {u['streak']} kun")
+
+
+@dp.message(CommandStart())
+async def start(m: Message):
+    db.execute("INSERT OR IGNORE INTO users(id, name, joined) VALUES(?,?,?)",
+               (m.from_user.id, m.from_user.first_name, today()))
+    db.commit()
+    u = user(m.from_user.id)
+    await m.answer("Xush kelibsan, Player. Tizim bugungi kvestingni tayyorladi.\n\n" + profile_text(u),
+                   reply_markup=menu(u))
+
+
+@dp.callback_query(F.data == "menu")
+async def to_menu(c: CallbackQuery):
+    u = user(c.from_user.id)
+    await c.message.answer(profile_text(u), reply_markup=menu(u))
+    await c.answer()
+
+
+@dp.callback_query(F.data == "p")
+async def prof(c: CallbackQuery):
+    u = user(c.from_user.id)
+    await c.message.answer(profile_text(u), reply_markup=menu(u))
+    await c.answer()
+
+
+@dp.callback_query(F.data == "top")
+async def top(c: CallbackQuery):
+    rows = db.execute("SELECT name, level FROM users ORDER BY level DESC, xp DESC LIMIT 10").fetchall()
+    text = "Reyting:\n" + "\n".join(f"{i}. {r['name']} | Level {r['level']} ({rank(r['level'])})"
+                                    for i, r in enumerate(rows, 1))
+    await c.message.answer(text)
+    await c.answer()
+
+
+@dp.callback_query(F.data == "q")
+async def quests(c: CallbackQuery):
+    u = user(c.from_user.id)
+    lv, d = u["level"], done_today(u["id"])
+    lines = [f"Kunlik kvest (Level {lv})"] + [
+        f"{'✅' if k in d else '⬜'} {v}: {label(k, lv)}" for k, v in QUESTS.items()]
+    rows = [[Btn(text=f"{v} boshlash", callback_data=f"go:{k}")] for k, v in QUESTS.items() if k not in d]
+    rows.append([Btn(text="Orqaga", callback_data="menu")])
+    await c.message.answer("\n".join(lines), reply_markup=Kb(inline_keyboard=rows))
+    await c.answer()
+
+
+@dp.callback_query(F.data.startswith("go:"))
+async def go(c: CallbackQuery):
+    k, uid = c.data[3:], c.from_user.id
+    if k in done_today(uid):
+        return await c.answer("Bu kvest bajarilgan", show_alert=True)
+    u = user(uid)
+    db.execute("REPLACE INTO pend VALUES(?,?,?,?,?)", (uid, k, "start", 0, today()))
+    db.commit()
+    await c.message.answer(f"{QUESTS[k]}: {label(k, u['level'])}\n\nBoshlashdan oldin soat rasmini yubor "
+                           "(vaqt aniq ko'rinsin). Rasm hozir kamerada olingan bo'lsin.")
+    await c.answer()
+
+
+@dp.message(F.photo)
+async def photo(m: Message):
+    uid = m.from_user.id
+    p = db.execute("SELECT * FROM pend WHERE uid=?", (uid,)).fetchone()
+    if not p or p["quest"] == "boss" or p["day"] != today():
+        return await m.answer("Avval menyudan kvestni tanla.")
+    if m.forward_origin:
+        return await m.answer("Forward qilingan rasm qabul qilinmaydi.")
+    u, k, ts = user(uid), p["quest"], int(m.date.timestamp())
+    await bot.send_photo(ADMIN, m.photo[-1].file_id,
+                         caption=f"{u['name']} ({uid}) | {QUESTS[k]} | {p['stage']}")
+    if p["stage"] == "start":
+        db.execute("UPDATE pend SET stage='end', ts=? WHERE uid=?", (ts, uid))
+        db.commit()
+        return await m.answer("Qabul qilindi. Kvestni bajar, tugagach soat rasmini yubor.")
+    min_s = min_sec(k, u["level"])
+    db.execute("DELETE FROM pend WHERE uid=?", (uid,))
+    if ts - p["ts"] < min_s:
+        db.commit()
+        return await m.answer(f"Juda tez: kamida {min_s // 60} daq {min_s % 60} soniya kerak. "
+                              "Kvestni qaytadan boshla.")
+    db.execute("INSERT OR IGNORE INTO done VALUES(?,?,?)", (uid, today(), k))
+    gain, all_done = DAILY_XP, len(done_today(uid)) == 3
+    if all_done:
+        gain += BONUS_XP
+        db.execute("UPDATE users SET streak=streak+1 WHERE id=?", (uid,))
+    db.commit()
+    lv = add_xp(uid, gain)
+    text = f"Kvest bajarildi! +{gain} XP"
+    if lv > u["level"]:
+        text += f"\nLEVEL UP! Endi level {lv}, rank {rank(lv)}"
+    if all_done:
+        text += "\nBugungi barcha kvestlar bajarildi."
+    await m.answer(text, reply_markup=menu(user(uid)))
+
+
+@dp.callback_query(F.data == "boss")
+async def boss(c: CallbackQuery):
+    uid, w = c.from_user.id, week()
+    u = user(uid)
+    lv = u["level"]
+    row = db.execute("SELECT status FROM boss WHERE uid=? AND week=?", (uid, w)).fetchone()
+    if row and row["status"] == "wait":
+        await c.message.answer("Videong tekshirilmoqda.")
+    elif row and row["status"] == "ok":
+        await c.message.answer("Bu haftaning boss'i yengilgan!")
+    else:
+        db.execute("REPLACE INTO pend VALUES(?,?,?,?,?)", (uid, "boss", "video", 0, today()))
+        db.commit()
+        await c.message.answer(
+            f"HAFTALIK BOSS\nOtjimaniya: {amount('push', lv) * 2} ta\nPress: {amount('press', lv) * 2} ta\n"
+            f"Yugurish: {round(amount('run', lv) * 1.5, 1)} km\n\nHammasini video qilib yubor. "
+            f"Muddat: yakshanbagacha ({6 - now().weekday()} kun qoldi).")
+    await c.answer()
+
+
+@dp.message(F.video | F.video_note)
+async def boss_video(m: Message):
+    uid, w = m.from_user.id, week()
+    p = db.execute("SELECT * FROM pend WHERE uid=?", (uid,)).fetchone()
+    if not p or p["quest"] != "boss":
+        return await m.answer("Avval menyudan Haftalik boss'ni tanla.")
+    if m.forward_origin:
+        return await m.answer("Forward qilingan video qabul qilinmaydi.")
+    u = user(uid)
+    db.execute("REPLACE INTO boss VALUES(?,?,?)", (uid, w, "wait"))
+    db.execute("DELETE FROM pend WHERE uid=?", (uid,))
+    db.commit()
+    await bot.send_message(ADMIN, f"Boss: {u['name']} ({uid}), level {u['level']}")
+    await m.copy_to(ADMIN, reply_markup=Kb(inline_keyboard=[[
+        Btn(text="Tasdiqlash", callback_data=f"bs:ok:{uid}:{w}"),
+        Btn(text="Rad etish", callback_data=f"bs:no:{uid}:{w}")]]))
+    await m.answer("Video qabul qilindi. Admin tekshiradi.")
+
+
+@dp.callback_query(F.data.startswith("bs:"))
+async def boss_review(c: CallbackQuery):
+    if c.from_user.id != ADMIN:
+        return await c.answer()
+    _, ans, uid, w = c.data.split(":", 3)
+    uid = int(uid)
+    row = db.execute("SELECT status FROM boss WHERE uid=? AND week=?", (uid, w)).fetchone()
+    if not row or row["status"] != "wait":
+        return await c.answer("Allaqachon ko'rilgan", show_alert=True)
+    db.execute("UPDATE boss SET status=? WHERE uid=? AND week=?", (ans, uid, w))
+    db.commit()
+    if ans == "ok":
+        add_xp(uid, BOSS_XP)
+        await bot.send_message(uid, f"Boss yengildi! +{BOSS_XP} XP")
+    else:
+        await bot.send_message(uid, "Boss videosi rad etildi. Menyudan qaytadan video yubor.")
+    await c.message.edit_reply_markup(reply_markup=None)
+    await c.answer("Tayyor")
+
+
+async def penalties():
+    while True:
+        y = (now() - timedelta(days=1)).strftime("%Y-%m-%d")
+        for u in db.execute("SELECT * FROM users WHERE joined<? AND penalized<?", (y, y)).fetchall():
+            n = db.execute("SELECT COUNT(*) FROM done WHERE uid=? AND day=?", (u["id"], y)).fetchone()[0]
+            if n < 3:
+                db.execute("UPDATE users SET xp=MAX(0, xp-?), streak=0, penalized=? WHERE id=?",
+                           (PENALTY, y, u["id"]))
+                try:
+                    await bot.send_message(u["id"], f"Kecha kvest bajarilmadi. Jarima: -{PENALTY} XP, streak 0 ga tushdi.")
+                except Exception:
+                    pass
+            else:
+                db.execute("UPDATE users SET penalized=? WHERE id=?", (y, u["id"]))
+        db.commit()
+        await asyncio.sleep(300)
+
+
+async def main():
+    asyncio.create_task(penalties())
+    await dp.start_polling(bot)
+
+asyncio.run(main())
