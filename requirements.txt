@@ -1,2 +1,3 @@
 aiogram>=3.4,<4
 tzdata
+emoji>=2.0

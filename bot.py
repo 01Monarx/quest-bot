@@ -1,9 +1,10 @@
 import asyncio, os, sqlite3
+import emoji
 from datetime import datetime, timedelta
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 from aiogram import Bot, Dispatcher, F
-from aiogram.filters import CommandStart
+from aiogram.filters import Command, CommandStart
 from aiogram.types import (CallbackQuery, InlineKeyboardButton as Btn,
                            InlineKeyboardMarkup as Kb, Message, WebAppInfo)
 
@@ -40,6 +41,16 @@ def rank(lv):
         if lv <= lim: return r
     return "S"
 def user(uid): return db.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+NICK_HELP = ("Player nikini yoz (2-20 belgi).\nRuxsat: harf, raqam, _ | ^ ~ $ va emoji.\n"
+             "Bo'sh joy va boshqa belgilar mumkin emas.")
+
+
+def valid_nick(s):
+    if not 2 <= len(emoji.replace_emoji(s, "x")) <= 20:
+        return False
+    return all(c.isalnum() or c in "_|^~$" for c in emoji.replace_emoji(s, ""))
+
+
 def done_today(uid):
     return {r["quest"] for r in db.execute("SELECT quest FROM done WHERE uid=? AND day=?", (uid, today()))}
 
@@ -78,14 +89,47 @@ def profile_text(u):
             f"XP: {u['xp']} / {need(lv)}\nStreak: {u['streak']} kun")
 
 
+async def ask_nick(m: Message):
+    db.execute("REPLACE INTO pend VALUES(?,?,?,?,?)", (m.from_user.id, "nick", "ask", 0, today()))
+    db.commit()
+    await m.answer(NICK_HELP)
+
+
 @dp.message(CommandStart())
 async def start(m: Message):
-    db.execute("INSERT OR IGNORE INTO users(id, name, joined) VALUES(?,?,?)",
-               (m.from_user.id, m.from_user.first_name, today()))
-    db.commit()
-    u = user(m.from_user.id)
+    uid = m.from_user.id
+    if not user(uid):
+        db.execute("INSERT INTO users(id, name, joined) VALUES(?,?,?)", (uid, m.from_user.first_name, today()))
+        db.commit()
+        await m.answer("Xush kelibsan! Tizimga kirish uchun nik tanla.")
+        return await ask_nick(m)
+    u = user(uid)
     await m.answer("Xush kelibsan, Player. Tizim bugungi kvestingni tayyorladi.\n\n" + profile_text(u),
                    reply_markup=menu(u))
+
+
+@dp.message(Command("nick"))
+async def nick_cmd(m: Message):
+    if not user(m.from_user.id):
+        return await m.answer("Avval /start bos.")
+    await ask_nick(m)
+
+
+@dp.message(F.text)
+async def nick_text(m: Message):
+    uid = m.from_user.id
+    p = db.execute("SELECT quest FROM pend WHERE uid=?", (uid,)).fetchone()
+    if not p or p["quest"] != "nick":
+        return await m.answer("Menyuni ochish uchun /start yoz.")
+    nick = m.text.strip()
+    if not valid_nick(nick):
+        return await m.answer("Bu nik mos emas.\n" + NICK_HELP)
+    if db.execute("SELECT 1 FROM users WHERE name=? AND id!=?", (nick, uid)).fetchone():
+        return await m.answer("Bu nik band, boshqasini yoz.")
+    db.execute("UPDATE users SET name=? WHERE id=?", (nick, uid))
+    db.execute("DELETE FROM pend WHERE uid=?", (uid,))
+    db.commit()
+    await m.answer(f"Nik saqlandi: {nick}", reply_markup=menu(user(uid)))
 
 
 @dp.callback_query(F.data == "menu")
@@ -140,7 +184,7 @@ async def go(c: CallbackQuery):
 async def photo(m: Message):
     uid = m.from_user.id
     p = db.execute("SELECT * FROM pend WHERE uid=?", (uid,)).fetchone()
-    if not p or p["quest"] == "boss" or p["day"] != today():
+    if not p or p["quest"] in ("boss", "nick") or p["day"] != today():
         return await m.answer("Avval menyudan kvestni tanla.")
     if m.forward_origin:
         return await m.answer("Forward qilingan rasm qabul qilinmaydi.")
