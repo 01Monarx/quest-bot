@@ -28,7 +28,7 @@ button:focus-visible{outline:2px solid var(--cyt);outline-offset:2px}
 <h2>KUNLIK KVEST</h2>
 <div class="row" id="push"><span>Otjimaniya</span><b></b></div>
 <div class="row" id="press"><span>Press</span><b></b></div>
-<div class="row" id="run"><span>Yugurish</span><b></b></div>
+<div class="row" id="pull"><span>Turnikda tortilish</span><b></b></div>
 <div class="boss" id="boss"></div>
 <button id="close">Botga qaytish</button>
 </main><script>
@@ -38,10 +38,9 @@ t('n','Player: '+g('n','Player'));t('l',g('l','1'));t('r',g('r','E'));t('s',g('s
 const x=+g('x',0),nd=+g('need',110);t('xt','XP '+x+' / '+nd);
 document.getElementById('xb').style.width=Math.min(100,x/nd*100)+'%';
 const d=g('d').split(',');
-[['push','pu','20 ta'],['press','pr','20 ta'],['run','ru','1 km']].forEach(([id,k,def])=>{
+[['push','pu','20 ta'],['press','pr','20 ta'],['pull','pl','3 ta']].forEach(([id,k,def])=>{
  const r=document.getElementById(id),b=r.querySelector('b');
  if(d.includes(id)){r.classList.add('done');b.textContent='Bajarildi';}else b.textContent=g(k,def);});
 const bd=+g('b',6);t('boss','Haftalik boss: '+(bd>0?bd+' kun qoldi':'bugun oxirgi kun'));
 document.getElementById('close').onclick=()=>tg?tg.close():history.back();
 </script></body></html>
-
