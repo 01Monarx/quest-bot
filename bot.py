@@ -315,7 +315,8 @@ async def boss(c: CallbackQuery):
         db.commit()
         await c.message.answer(
             f"HAFTALIK BOSS\nOtjimaniya: {amount('push', lv) * 2} ta\nPress: {amount('press', lv) * 2} ta\n"
-            f"Turnikda tortilish: {math.ceil(amount('pull', lv) * 1.5)} ta\n\nHammasini video qilib yubor. "
+            f"Turnikda tortilish: {math.ceil(amount('pull', lv) * 1.5)} ta\n\nHamma mashqlar 30 daqiqa ichida bajarilishi kerak.\n"
+            f"Hammasini bitta videoda yubor. "
             f"Muddat: yakshanbagacha ({6 - now().weekday()} kun qoldi).")
     await c.answer()
 
@@ -424,7 +425,7 @@ async def lt_pick(c: CallbackQuery):
     db.commit()
     kind = "RANK TESTI" if n in RANK_STARTS else "LEVEL TESTI"
     await c.message.answer(f"{kind}: Level {n} (Rank {rank(n)})\n\n{test_text(n)}\n\n"
-                           "Hammasini bitta videoda ko'rsat va videoni yubor.")
+                           "Hamma mashqlar 30 daqiqa ichida bajarilishi kerak.\nHammasini bitta videoda ko'rsat va videoni yubor.")
     await c.answer()
 
 
