@@ -23,6 +23,8 @@ CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT, level INT DE
 CREATE TABLE IF NOT EXISTS done(uid INT, day TEXT, quest TEXT, PRIMARY KEY(uid, day, quest));
 CREATE TABLE IF NOT EXISTS pend(uid INTEGER PRIMARY KEY, quest TEXT, stage TEXT, ts INT, day TEXT);
 CREATE TABLE IF NOT EXISTS boss(uid INT, week TEXT, status TEXT, PRIMARY KEY(uid, week));
+CREATE TABLE IF NOT EXISTS ltest(uid INTEGER PRIMARY KEY, target INT, status TEXT, day TEXT);
+CREATE TABLE IF NOT EXISTS rej(admin INTEGER PRIMARY KEY, kind TEXT, uid INT, key TEXT);
 """)
 bot, dp = Bot(TOKEN), Dispatcher()
 
@@ -58,6 +60,26 @@ NICK_HELP = ("Player nikini yoz (2-20 belgi).\nRuxsat: harf, raqam, _ | ^ ~ $ va
              "Bo'sh joy va boshqa belgilar mumkin emas.")
 
 
+MAX_TEST = 60
+RANK_STARTS = {11, 21, 31, 41, 51}
+
+
+def test_text(n):
+    k = 1 if n not in RANK_STARTS else 2
+    pull = amount("pull", n) if n not in RANK_STARTS else math.ceil(amount("pull", n) * 1.5)
+    return (f"Otjimaniya: {amount('push', n) * k} ta\nPress: {amount('press', n) * k} ta\n"
+            f"Turnikda tortilish: {pull} ta")
+
+
+def test_blocked(uid):
+    row = db.execute("SELECT * FROM ltest WHERE uid=?", (uid,)).fetchone()
+    if row and row["status"] == "wait":
+        return "Videong tekshirilmoqda."
+    if row and row["status"] == "no" and row["day"] == today():
+        return "Test bugun rad etilgan. Ertaga qayta urinib ko'r."
+    return None
+
+
 def valid_nick(s):
     if not 2 <= len(emoji.replace_emoji(s, "x")) <= 20:
         return False
@@ -91,7 +113,8 @@ def app_url(u):
 def menu(u):
     rows = [[Btn(text="Bugungi kvest", callback_data="q")],
             [Btn(text="Profil", callback_data="p"), Btn(text="Reyting", callback_data="top")],
-            [Btn(text="Haftalik boss", callback_data="boss")]]
+            [Btn(text="Haftalik boss", callback_data="boss")],
+            [Btn(text="Level testi", callback_data="lt")]]
     if WEBAPP:
         rows.append([Btn(text="Mini App ochish", web_app=WebAppInfo(url=app_url(u)))])
     return Kb(inline_keyboard=rows)
@@ -165,6 +188,14 @@ async def users_cmd(m: Message):
 @dp.message(F.text)
 async def nick_text(m: Message):
     uid = m.from_user.id
+    if uid == ADMIN:
+        r = db.execute("SELECT * FROM rej WHERE admin=?", (uid,)).fetchone()
+        if r:
+            db.execute("DELETE FROM rej WHERE admin=?", (uid,))
+            db.commit()
+            if await send_reject(r, m.text.strip()):
+                return await m.answer("Rad etish xabari o'yinchiga yuborildi.")
+            return await m.answer("O'yinchiga xabar yuborib bo'lmadi (botni bloklagan bo'lishi mumkin).")
     p = db.execute("SELECT quest FROM pend WHERE uid=?", (uid,)).fetchone()
     if not p or p["quest"] != "nick":
         return await m.answer("Menyuni ochish uchun /start yoz.")
@@ -233,7 +264,7 @@ async def go(c: CallbackQuery):
 async def photo(m: Message):
     uid = m.from_user.id
     p = db.execute("SELECT * FROM pend WHERE uid=?", (uid,)).fetchone()
-    if not p or p["quest"] in ("boss", "nick") or p["day"] != today():
+    if not p or p["quest"] in ("boss", "nick", "ltest") or p["day"] != today():
         return await m.answer("Avval menyudan kvestni tanla.")
     if m.forward_origin:
         return await m.answer("Forward qilingan rasm qabul qilinmaydi.")
@@ -293,19 +324,132 @@ async def boss(c: CallbackQuery):
 async def boss_video(m: Message):
     uid, w = m.from_user.id, week()
     p = db.execute("SELECT * FROM pend WHERE uid=?", (uid,)).fetchone()
-    if not p or p["quest"] != "boss":
-        return await m.answer("Avval menyudan Haftalik boss'ni tanla.")
+    if not p or p["quest"] not in ("boss", "ltest"):
+        return await m.answer("Avval menyudan Haftalik boss'ni yoki Level testini tanla.")
     if m.forward_origin:
         return await m.answer("Forward qilingan video qabul qilinmaydi.")
     u = user(uid)
+    if p["quest"] == "ltest":
+        target = p["ts"]
+        if target <= u["level"]:
+            db.execute("DELETE FROM pend WHERE uid=?", (uid,))
+            db.commit()
+            return await m.answer("Bu level senga mos emas. Menyudan qaytadan tanla.")
+        db.execute("REPLACE INTO ltest VALUES(?,?,?,?)", (uid, target, "wait", today()))
+        db.execute("DELETE FROM pend WHERE uid=?", (uid,))
+        db.commit()
+        await bot.send_message(ADMIN, f"Level testi: {u['name']} ({uid})\n"
+                                      f"Hozir: Level {u['level']}, Rank {rank(u['level'])}\n"
+                                      f"So'ralgan: Level {target}, Rank {rank(target)}")
+        await m.copy_to(ADMIN, reply_markup=Kb(inline_keyboard=[[
+            Btn(text="Tasdiqlash", callback_data=f"lr:ok:{uid}:{target}"),
+            Btn(text="Rad etish", callback_data=f"lr:no:{uid}:{target}")]]))
+        return await m.answer("Video qabul qilindi. Admin tekshiradi.")
     db.execute("REPLACE INTO boss VALUES(?,?,?)", (uid, w, "wait"))
     db.execute("DELETE FROM pend WHERE uid=?", (uid,))
     db.commit()
-    await bot.send_message(ADMIN, f"Boss: {u['name']} ({uid}), level {u['level']}")
+    await bot.send_message(ADMIN, f"Boss: {u['name']} ({uid}) | Hozir: Level {u['level']}, Rank {rank(u['level'])}")
     await m.copy_to(ADMIN, reply_markup=Kb(inline_keyboard=[[
         Btn(text="Tasdiqlash", callback_data=f"bs:ok:{uid}:{w}"),
         Btn(text="Rad etish", callback_data=f"bs:no:{uid}:{w}")]]))
     await m.answer("Video qabul qilindi. Admin tekshiradi.")
+
+
+async def send_reject(r, reason):
+    is_boss = r["kind"] == "boss"
+    text = ("Boss videosi" if is_boss else "Test videosi") + " rad etildi."
+    if reason and reason != "-":
+        text += f"\nSabab: {reason}"
+    text += "\nMenyudan qaytadan video yubor." if is_boss else "\nErtaga qayta urinib ko'rishing mumkin."
+    try:
+        await bot.send_message(r["uid"], text)
+        return True
+    except Exception:
+        return False
+
+
+async def ask_reason(c: CallbackQuery, kind, uid, key):
+    old = db.execute("SELECT * FROM rej WHERE admin=?", (ADMIN,)).fetchone()
+    if old:
+        await send_reject(old, "")  # oldingisi sababsiz yuboriladi
+    db.execute("REPLACE INTO rej VALUES(?,?,?,?)", (ADMIN, kind, uid, key))
+    db.commit()
+    await c.message.answer("Rad etish sababini yoz. Sababsiz bo'lsa, - yoz.")
+
+
+async def show_tests(c: CallbackQuery, page: int):
+    u = user(c.from_user.id)
+    msg = test_blocked(c.from_user.id)
+    if msg:
+        return await c.answer(msg, show_alert=True)
+    levels = list(range(u["level"] + 1, MAX_TEST + 1))
+    if not levels:
+        return await c.answer("Yuqoriroq level testi yo'q.", show_alert=True)
+    pages = (len(levels) - 1) // 10 + 1
+    page = max(0, min(page, pages - 1))
+    rows = [[Btn(text=f"Level {n} | Rank {rank(n)}" + (" (rank testi)" if n in RANK_STARTS else ""),
+                 callback_data=f"lt:t:{n}")] for n in levels[page * 10:(page + 1) * 10]]
+    nav = []
+    if page > 0:
+        nav.append(Btn(text="Oldingi", callback_data=f"lt:p:{page - 1}"))
+    if page < pages - 1:
+        nav.append(Btn(text="Keyingi", callback_data=f"lt:p:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([Btn(text="Orqaga", callback_data="menu")])
+    await c.message.answer("Qaysi levelga sakramoqchisan? Mashqni tanla:", reply_markup=Kb(inline_keyboard=rows))
+    await c.answer()
+
+
+@dp.callback_query(F.data == "lt")
+async def lt_menu(c: CallbackQuery):
+    await show_tests(c, 0)
+
+
+@dp.callback_query(F.data.startswith("lt:p:"))
+async def lt_page(c: CallbackQuery):
+    await show_tests(c, int(c.data[5:]))
+
+
+@dp.callback_query(F.data.startswith("lt:t:"))
+async def lt_pick(c: CallbackQuery):
+    uid, n = c.from_user.id, int(c.data[5:])
+    u = user(uid)
+    msg = test_blocked(uid)
+    if msg:
+        return await c.answer(msg, show_alert=True)
+    if not u["level"] < n <= MAX_TEST:
+        return await c.answer("Bu level mos emas.", show_alert=True)
+    db.execute("REPLACE INTO pend VALUES(?,?,?,?,?)", (uid, "ltest", "video", n, today()))
+    db.commit()
+    kind = "RANK TESTI" if n in RANK_STARTS else "LEVEL TESTI"
+    await c.message.answer(f"{kind}: Level {n} (Rank {rank(n)})\n\n{test_text(n)}\n\n"
+                           "Hammasini bitta videoda ko'rsat va videoni yubor.")
+    await c.answer()
+
+
+@dp.callback_query(F.data.startswith("lr:"))
+async def lt_review(c: CallbackQuery):
+    if c.from_user.id != ADMIN:
+        return await c.answer()
+    _, ans, uid, target = c.data.split(":", 3)
+    uid, target = int(uid), int(target)
+    row = db.execute("SELECT * FROM ltest WHERE uid=?", (uid,)).fetchone()
+    if not row or row["status"] != "wait" or row["target"] != target:
+        return await c.answer("Allaqachon ko'rilgan", show_alert=True)
+    if ans == "ok":
+        if target > user(uid)["level"]:
+            db.execute("UPDATE users SET level=?, xp=0 WHERE id=?", (target, uid))
+        db.execute("UPDATE ltest SET status='ok' WHERE uid=?", (uid,))
+        db.commit()
+        await bot.send_message(uid, f"Test tasdiqlandi! Endi level {target}, rank {rank(target)}.",
+                               reply_markup=menu(user(uid)))
+    else:
+        db.execute("UPDATE ltest SET status='no', day=? WHERE uid=?", (today(), uid))
+        db.commit()
+        await ask_reason(c, "ltest", uid, str(target))
+    await c.message.edit_reply_markup(reply_markup=None)
+    await c.answer("Tayyor")
 
 
 @dp.callback_query(F.data.startswith("bs:"))
@@ -323,7 +467,7 @@ async def boss_review(c: CallbackQuery):
         add_xp(uid, BOSS_XP)
         await bot.send_message(uid, f"Boss yengildi! +{BOSS_XP} XP")
     else:
-        await bot.send_message(uid, "Boss videosi rad etildi. Menyudan qaytadan video yubor.")
+        await ask_reason(c, "boss", uid, w)
     await c.message.edit_reply_markup(reply_markup=None)
     await c.answer("Tayyor")
 
