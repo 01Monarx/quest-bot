@@ -185,6 +185,58 @@ async def users_cmd(m: Message):
         await m.answer(c)
 
 
+RANK_START = {"E": 1, "D": 11, "C": 21, "B": 31, "A": 41, "S": 51}
+MAX_LEVEL = 999
+SET_HELP = "Nik bo'sh joyli bo'lsa, o'rniga ID yoz (ID'ni /users dan ol)."
+
+
+def find_user(who):
+    u = db.execute("SELECT * FROM users WHERE name=?", (who,)).fetchone()
+    if not u and who.isdigit():
+        u = user(int(who))
+    return u
+
+
+async def admin_set_level(m: Message, u, lv):
+    db.execute("UPDATE users SET level=?, xp=0 WHERE id=?", (lv, u["id"]))
+    db.commit()
+    try:
+        await bot.send_message(u["id"], f"Admin levelingni {lv} ga o'zgartirdi (Rank {rank(lv)}).")
+    except Exception:
+        pass
+    await m.answer(f"{u['name']}: Level {lv}, Rank {rank(lv)}.")
+
+
+@dp.message(Command("setlevel"))
+async def setlevel(m: Message):
+    if m.from_user.id != ADMIN:
+        return
+    parts = (m.text or "").split()
+    if len(parts) != 3 or not parts[2].isdigit():
+        return await m.answer("Ishlatish: /setlevel nik_yoki_ID level\nMasalan: /setlevel Sardor 25\n" + SET_HELP)
+    u = find_user(parts[1])
+    if not u:
+        return await m.answer("Bunday o'yinchi topilmadi.")
+    lv = int(parts[2])
+    if not 1 <= lv <= MAX_LEVEL:
+        return await m.answer(f"Level 1 dan {MAX_LEVEL} gacha bo'lishi kerak.")
+    await admin_set_level(m, u, lv)
+
+
+@dp.message(Command("setrank"))
+async def setrank(m: Message):
+    if m.from_user.id != ADMIN:
+        return
+    parts = (m.text or "").split()
+    if len(parts) != 3 or parts[2].upper() not in RANK_START:
+        return await m.answer("Ishlatish: /setrank nik_yoki_ID rank (E, D, C, B, A yoki S)\n"
+                              "Masalan: /setrank Sardor D\n" + SET_HELP)
+    u = find_user(parts[1])
+    if not u:
+        return await m.answer("Bunday o'yinchi topilmadi.")
+    await admin_set_level(m, u, RANK_START[parts[2].upper()])
+
+
 @dp.message(F.text)
 async def nick_text(m: Message):
     uid = m.from_user.id
