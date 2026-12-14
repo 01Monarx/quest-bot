@@ -5,6 +5,7 @@ from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
+from aiogram.exceptions import TelegramRetryAfter
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (CallbackQuery, InlineKeyboardButton as Btn,
                            InlineKeyboardMarkup as Kb, Message, WebAppInfo)
@@ -29,6 +30,7 @@ CREATE TABLE IF NOT EXISTS pend(uid INTEGER PRIMARY KEY, quest TEXT, stage TEXT,
 CREATE TABLE IF NOT EXISTS boss(uid INT, week TEXT, status TEXT, PRIMARY KEY(uid, week));
 CREATE TABLE IF NOT EXISTS ltest(uid INTEGER PRIMARY KEY, target INT, status TEXT, day TEXT);
 CREATE TABLE IF NOT EXISTS trophy(uid INT, week TEXT, PRIMARY KEY(uid, week));
+CREATE TABLE IF NOT EXISTS bc(admin INTEGER PRIMARY KEY, state TEXT, text TEXT);
 CREATE TABLE IF NOT EXISTS rej(admin INTEGER PRIMARY KEY, kind TEXT, uid INT, key TEXT);
 """)
 bot, dp = Bot(TOKEN), Dispatcher()
@@ -232,6 +234,60 @@ async def delavatar(m: Message):
     await m.answer("Bu o'yinchida avatar yo'q.")
 
 
+TASKS = set()
+
+
+@dp.message(Command("xabar"))
+async def xabar_cmd(m: Message):
+    if m.from_user.id != ADMIN:
+        return
+    if db.execute("SELECT 1 FROM rej WHERE admin=?", (ADMIN,)).fetchone():
+        return await m.answer("Avval rad etish sababini yozib yubor.")
+    db.execute("REPLACE INTO bc VALUES(?,?,?)", (ADMIN, "ask", ""))
+    db.commit()
+    await m.answer("Hamma o'yinchilarga yuboriladigan xabar matnini yoz.")
+
+
+async def run_broadcast(text):
+    ids = [r["id"] for r in db.execute("SELECT id FROM users").fetchall()]
+    ok = bad = 0
+    for uid in ids:
+        for _ in range(2):
+            try:
+                await bot.send_message(uid, text)
+                ok += 1
+                break
+            except TelegramRetryAfter as e:
+                await asyncio.sleep(e.retry_after + 1)
+            except Exception:
+                bad += 1
+                break
+        else:
+            bad += 1
+        await asyncio.sleep(0.06)
+    await bot.send_message(ADMIN, f"Xabar yuborildi: {ok} ta yetdi, {bad} ta yetmadi.")
+
+
+@dp.callback_query(F.data.in_({"bc:go", "bc:no"}))
+async def bc_btn(c: CallbackQuery):
+    if c.from_user.id != ADMIN:
+        return await c.answer()
+    row = db.execute("SELECT * FROM bc WHERE admin=?", (ADMIN,)).fetchone()
+    if not row or row["state"] != "ready":
+        return await c.answer("Xabar topilmadi.", show_alert=True)
+    db.execute("DELETE FROM bc WHERE admin=?", (ADMIN,))
+    db.commit()
+    await c.message.edit_reply_markup(reply_markup=None)
+    if c.data == "bc:no":
+        await c.message.answer("Bekor qilindi.")
+        return await c.answer()
+    task = asyncio.create_task(run_broadcast(row["text"]))
+    TASKS.add(task)
+    task.add_done_callback(TASKS.discard)
+    await c.message.answer("Yuborilmoqda... Tugagach hisobot keladi.")
+    await c.answer()
+
+
 RANK_START = {"E": 1, "D": 11, "C": 21, "B": 31, "A": 41, "S": 51}
 MAX_LEVEL = 999
 SET_HELP = "Nik bo'sh joyli bo'lsa, o'rniga ID yoz (ID'ni /users dan ol)."
@@ -295,6 +351,17 @@ async def nick_text(m: Message):
             if await send_reject(r, m.text.strip()):
                 return await m.answer("Rad etish xabari o'yinchiga yuborildi.")
             return await m.answer("O'yinchiga xabar yuborib bo'lmadi (botni bloklagan bo'lishi mumkin).")
+        b = db.execute("SELECT * FROM bc WHERE admin=?", (uid,)).fetchone()
+        if b and b["state"] == "ask":
+            text = m.text.strip()
+            if len(text) > 4000:
+                return await m.answer("Matn juda uzun (4000 belgigacha bo'lsin). Qisqaroq yoz.")
+            db.execute("REPLACE INTO bc VALUES(?,?,?)", (uid, "ready", text))
+            db.commit()
+            return await m.answer("Ko'rib chiq, shu matn hamma o'yinchilarga yuboriladi:\n\n" + text,
+                                  reply_markup=Kb(inline_keyboard=[[
+                                      Btn(text="Yuborish", callback_data="bc:go"),
+                                      Btn(text="Bekor qilish", callback_data="bc:no")]]))
     p = db.execute("SELECT quest FROM pend WHERE uid=?", (uid,)).fetchone()
     if not p or p["quest"] != "nick":
         return await m.answer("Menyuni ochish uchun /start yoz.")
