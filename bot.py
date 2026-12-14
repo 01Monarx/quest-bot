@@ -3,6 +3,7 @@ import emoji
 from datetime import datetime, timedelta
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
+from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (CallbackQuery, InlineKeyboardButton as Btn,
@@ -13,7 +14,10 @@ ADMIN = int(os.environ["ADMIN_ID"])
 WEBAPP = os.environ.get("WEBAPP_URL", "")
 TZ = ZoneInfo("Asia/Tashkent")
 DAILY_XP, BONUS_XP, BOSS_XP, PENALTY = 30, 10, 300, 50
-QUESTS = {"push": "Otjimaniya", "press": "Press", "pull": "Turnikda tortilish"}
+QUESTS = {"push": "Otjimaniya", "press": "Press", "squat": "O'tirib turish"}
+PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
+AVATAR_DIR = os.path.join(os.path.dirname(os.path.abspath(os.environ.get("DB_PATH", "quest.db"))), "avatars")
+os.makedirs(AVATAR_DIR, exist_ok=True)
 
 db = sqlite3.connect(os.environ.get("DB_PATH", "quest.db"), check_same_thread=False)
 db.row_factory = sqlite3.Row
@@ -24,6 +28,7 @@ CREATE TABLE IF NOT EXISTS done(uid INT, day TEXT, quest TEXT, PRIMARY KEY(uid, 
 CREATE TABLE IF NOT EXISTS pend(uid INTEGER PRIMARY KEY, quest TEXT, stage TEXT, ts INT, day TEXT);
 CREATE TABLE IF NOT EXISTS boss(uid INT, week TEXT, status TEXT, PRIMARY KEY(uid, week));
 CREATE TABLE IF NOT EXISTS ltest(uid INTEGER PRIMARY KEY, target INT, status TEXT, day TEXT);
+CREATE TABLE IF NOT EXISTS trophy(uid INT, week TEXT, PRIMARY KEY(uid, week));
 CREATE TABLE IF NOT EXISTS rej(admin INTEGER PRIMARY KEY, kind TEXT, uid INT, key TEXT);
 """)
 bot, dp = Bot(TOKEN), Dispatcher()
@@ -35,12 +40,9 @@ def week():
     y, w, _ = now().isocalendar()
     return f"{y}-W{w}"
 def need(lv): return 100 + 10 * lv
-def amount(q, lv):
-    if q == "pull":
-        return min(30, 3 + (lv - 1) // 2)
-    return min(100, 20 + 2 * (lv - 1))
+def amount(q, lv): return min(100, 20 + 2 * (lv - 1))
 def label(q, lv): return f"{amount(q, lv)} ta"
-def min_sec(q, lv): return int(amount(q, lv) * (3 if q == "pull" else 1.5))  # eng kam vaqt
+def min_sec(q, lv): return int(amount(q, lv) * 1.5)  # eng kam vaqt
 def rank(lv):
     for lim, r in ((10, "E"), (20, "D"), (30, "C"), (40, "B"), (50, "A")):
         if lv <= lim: return r
@@ -56,8 +58,20 @@ for _u in db.execute("SELECT id, level, xp FROM users WHERE total_xp=0").fetchal
     db.execute("UPDATE users SET total_xp=? WHERE id=?", (_t, _u["id"]))
 db.commit()
 
+db.execute("INSERT OR IGNORE INTO trophy SELECT uid, week FROM boss WHERE status='ok'")
+db.commit()
+
 NICK_HELP = ("Player nikini yoz (2-20 belgi).\nRuxsat: harf, raqam, _ | ^ ~ $ va emoji.\n"
              "Bo'sh joy va boshqa belgilar mumkin emas.")
+
+
+def avatar_path(uid): return os.path.join(AVATAR_DIR, f"{int(uid)}.jpg")
+def trophies(uid): return db.execute("SELECT COUNT(*) FROM trophy WHERE uid=?", (uid,)).fetchone()[0]
+def avatar_url(uid):
+    f = avatar_path(uid)
+    if PUBLIC_URL and os.path.exists(f):
+        return f"{PUBLIC_URL}/a/{int(uid)}.jpg?v={int(os.path.getmtime(f))}"
+    return ""
 
 
 MAX_TEST = 60
@@ -65,10 +79,9 @@ RANK_STARTS = {11, 21, 31, 41, 51}
 
 
 def test_text(n):
-    k = 1 if n not in RANK_STARTS else 2
-    pull = amount("pull", n) if n not in RANK_STARTS else math.ceil(amount("pull", n) * 1.5)
+    k = 2 if n in RANK_STARTS else 1
     return (f"Otjimaniya: {amount('push', n) * k} ta\nPress: {amount('press', n) * k} ta\n"
-            f"Turnikda tortilish: {pull} ta")
+            f"O'tirib turish: {amount('squat', n) * k} ta")
 
 
 def test_blocked(uid):
@@ -105,8 +118,9 @@ def add_xp(uid, n):
 def app_url(u):
     lv = u["level"]
     p = dict(n=u["name"], l=lv, r=rank(lv), x=u["xp"], need=need(lv), s=u["streak"],
-             pu=label("push", lv), pr=label("press", lv), pl=label("pull", lv),
-             d=",".join(sorted(done_today(u["id"]))), b=6 - now().weekday())
+             pu=label("push", lv), pr=label("press", lv), sq=label("squat", lv),
+             d=",".join(sorted(done_today(u["id"]))), b=6 - now().weekday(),
+             tr=trophies(u["id"]), av=avatar_url(u["id"]))
     return WEBAPP + "?" + urlencode(p)
 
 
@@ -114,7 +128,7 @@ def menu(u):
     rows = [[Btn(text="Bugungi kvest", callback_data="q")],
             [Btn(text="Profil", callback_data="p"), Btn(text="Reyting", callback_data="top")],
             [Btn(text="Haftalik boss", callback_data="boss")],
-            [Btn(text="Level testi", callback_data="lt")]]
+            [Btn(text="Level testi", callback_data="lt"), Btn(text="Avatar", callback_data="av")]]
     if WEBAPP:
         rows.append([Btn(text="Mini App ochish", web_app=WebAppInfo(url=app_url(u)))])
     return Kb(inline_keyboard=rows)
@@ -183,6 +197,39 @@ async def users_cmd(m: Message):
     chunks.append(cur)
     for c in chunks:
         await m.answer(c)
+
+
+async def ask_avatar(uid, answer):
+    db.execute("REPLACE INTO pend VALUES(?,?,?,?,?)", (uid, "avatar", "photo", 0, today()))
+    db.commit()
+    await answer("Avatar uchun rasm yubor (oddiy rasm sifatida, fayl emas).")
+
+
+@dp.message(Command("avatar"))
+async def avatar_cmd(m: Message):
+    if not user(m.from_user.id):
+        return await m.answer("Avval /start bos.")
+    await ask_avatar(m.from_user.id, m.answer)
+
+
+@dp.callback_query(F.data == "av")
+async def avatar_btn(c: CallbackQuery):
+    await ask_avatar(c.from_user.id, c.message.answer)
+    await c.answer()
+
+
+@dp.message(Command("delavatar"))
+async def delavatar(m: Message):
+    if m.from_user.id != ADMIN:
+        return
+    parts = (m.text or "").split()
+    if len(parts) != 2 or not parts[1].isdigit():
+        return await m.answer("Ishlatish: /delavatar ID")
+    f = avatar_path(parts[1])
+    if os.path.exists(f):
+        os.remove(f)
+        return await m.answer("Avatar o'chirildi.")
+    await m.answer("Bu o'yinchida avatar yo'q.")
 
 
 RANK_START = {"E": 1, "D": 11, "C": 21, "B": 31, "A": 41, "S": 51}
@@ -316,6 +363,15 @@ async def go(c: CallbackQuery):
 async def photo(m: Message):
     uid = m.from_user.id
     p = db.execute("SELECT * FROM pend WHERE uid=?", (uid,)).fetchone()
+    if p and p["quest"] == "avatar":
+        if m.forward_origin:
+            return await m.answer("Forward qilingan rasm qabul qilinmaydi.")
+        await bot.download(m.photo[-1], destination=avatar_path(uid))
+        db.execute("DELETE FROM pend WHERE uid=?", (uid,))
+        db.commit()
+        u = user(uid)
+        await bot.send_photo(ADMIN, m.photo[-1].file_id, caption=f"Yangi avatar: {u['name']} ({uid})")
+        return await m.answer("Avatar saqlandi. Mini App'ni qaytadan och.", reply_markup=menu(u))
     if not p or p["quest"] in ("boss", "nick", "ltest") or p["day"] != today():
         return await m.answer("Avval menyudan kvestni tanla.")
     if m.forward_origin:
@@ -367,7 +423,7 @@ async def boss(c: CallbackQuery):
         db.commit()
         await c.message.answer(
             f"HAFTALIK BOSS\nOtjimaniya: {amount('push', lv) * 2} ta\nPress: {amount('press', lv) * 2} ta\n"
-            f"Turnikda tortilish: {math.ceil(amount('pull', lv) * 1.5)} ta\n\nHamma mashqlar 30 daqiqa ichida bajarilishi kerak.\n"
+            f"O'tirib turish: {amount('squat', lv) * 2} ta\n\nHamma mashqlar 30 daqiqa ichida bajarilishi kerak.\n"
             f"Hammasini bitta videoda yubor. "
             f"Muddat: yakshanbagacha ({6 - now().weekday()} kun qoldi).")
     await c.answer()
@@ -518,7 +574,9 @@ async def boss_review(c: CallbackQuery):
     db.commit()
     if ans == "ok":
         add_xp(uid, BOSS_XP)
-        await bot.send_message(uid, f"Boss yengildi! +{BOSS_XP} XP")
+        db.execute("INSERT OR IGNORE INTO trophy VALUES(?,?)", (uid, w))
+        db.commit()
+        await bot.send_message(uid, f"Boss yengildi! +{BOSS_XP} XP va yangi kubok!")
     else:
         await ask_reason(c, "boss", uid, w)
     await c.message.edit_reply_markup(reply_markup=None)
@@ -529,7 +587,7 @@ async def penalties():
     while True:
         y = (now() - timedelta(days=1)).strftime("%Y-%m-%d")
         for u in db.execute("SELECT * FROM users WHERE joined<? AND penalized<?", (y, y)).fetchall():
-            n = db.execute("SELECT COUNT(*) FROM done WHERE uid=? AND day=? AND quest IN ('push','press','pull')", (u["id"], y)).fetchone()[0]
+            n = db.execute("SELECT COUNT(*) FROM done WHERE uid=? AND day=? AND quest IN ('push','press','squat')", (u["id"], y)).fetchone()[0]
             if n < 3:
                 db.execute("UPDATE users SET xp=MAX(0, xp-?), streak=0, penalized=? WHERE id=?",
                            (PENALTY, y, u["id"]))
@@ -543,7 +601,24 @@ async def penalties():
         await asyncio.sleep(300)
 
 
+async def avatar_file(request):
+    f = avatar_path(request.match_info["uid"])
+    if not os.path.exists(f):
+        raise web.HTTPNotFound()
+    return web.FileResponse(f, headers={"Cache-Control": "public, max-age=300"})
+
+
+async def start_web():
+    app = web.Application()
+    app.router.add_get("/", lambda r: web.Response(text="ok"))
+    app.router.add_get(r"/a/{uid:\d+}.jpg", avatar_file)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", int(os.environ.get("PORT", 8080))).start()
+
+
 async def main():
+    await start_web()
     asyncio.create_task(penalties())
     await dp.start_polling(bot)
 
